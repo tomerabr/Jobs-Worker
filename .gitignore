@@ -1,0 +1,23 @@
+# Security / Secrets
+.env
+
+# Python / Test Caches
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.coverage
+pytest.ini
+
+# IDEs
+.vscode/
+.idea/
+
+# Drafts and AI Notes (Not required for submission)
+spec.md
+redis_design.md
+RATIONALE.md
+openapi.yaml
+schema.sql
+requirements.txt
+requirements-dev.txt

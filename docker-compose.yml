@@ -1,0 +1,182 @@
+name: jobqueue
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL — durable source of truth for all job state.
+  # schema.sql is mounted into initdb.d and executed automatically the first
+  # time the data volume is created (i.e. on a fresh `docker compose up`).
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB:       ${POSTGRES_DB:-jobqueue}
+      POSTGRES_USER:     ${POSTGRES_USER:-jobqueue}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+    ports:
+      - "5432:5432"        # exposed so local `psql` and Alembic can connect
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-jobqueue} -d ${POSTGRES_DB:-jobqueue}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - jobqueue_net
+
+  # ---------------------------------------------------------------------------
+  # Redis — priority queue, distributed locks, heartbeats, deduplication.
+  # AOF + everysec fsync: survives restarts without losing queued job IDs.
+  # noeviction: Redis will refuse new writes rather than silently drop jobs.
+  # ---------------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: >
+      redis-server
+      --appendonly yes
+      --appendfsync everysec
+      --maxmemory ${REDIS_MAXMEMORY:-256mb}
+      --maxmemory-policy noeviction
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"        # exposed for local redis-cli inspection
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    networks:
+      - jobqueue_net
+
+  # ---------------------------------------------------------------------------
+  # API — FastAPI served by Uvicorn.
+  # --reload + src volume mount enables live code reloading in development.
+  # Remove both for production (set DEBUG=false, drop the volumes key).
+  # ---------------------------------------------------------------------------
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+    command: >
+      uvicorn src.api.main:app
+      --host 0.0.0.0
+      --port 8000
+      --reload
+      --log-level ${LOG_LEVEL:-info}
+    restart: unless-stopped
+    ports:
+      - "${API_PORT:-8000}:8000"
+    volumes:
+      - ./src:/app/src:ro  # dev only — remove in production
+    environment:
+      DATABASE_URL:            "postgresql+asyncpg://${POSTGRES_USER:-jobqueue}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-jobqueue}"
+      REDIS_URL:               "${REDIS_URL:-redis://redis:6379/0}"
+      LOG_LEVEL:               "${LOG_LEVEL:-info}"
+      DEBUG:                   "${DEBUG:-true}"
+      IDEMPOTENCY_TTL_SECONDS: "${IDEMPOTENCY_TTL_SECONDS:-86400}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: >
+        ["CMD", "python", "-c",
+         "import urllib.request, sys; r=urllib.request.urlopen('http://localhost:8000/api/v1/health',timeout=5); sys.exit(0 if r.status==200 else 1)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    networks:
+      - jobqueue_net
+
+  # ---------------------------------------------------------------------------
+  # Worker — background job processor.
+  # Scale with:  docker compose up --scale worker=4
+  # Each replica derives its worker_id from its container hostname at runtime.
+  # ---------------------------------------------------------------------------
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+    command: python -m src.worker.main
+    restart: unless-stopped
+    volumes:
+      - ./src:/app/src:ro  # dev only — remove in production
+    environment:
+      DATABASE_URL:               "postgresql+asyncpg://${POSTGRES_USER:-jobqueue}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-jobqueue}"
+      REDIS_URL:                  "${REDIS_URL:-redis://redis:6379/0}"
+      LOG_LEVEL:                  "${LOG_LEVEL:-info}"
+      DEBUG:                      "${DEBUG:-false}"
+      WORKER_CONCURRENCY:         "${WORKER_CONCURRENCY:-4}"
+      HEARTBEAT_INTERVAL_SECONDS: "${HEARTBEAT_INTERVAL_SECONDS:-15}"
+      HEARTBEAT_TTL_SECONDS:      "${HEARTBEAT_TTL_SECONDS:-45}"
+      REAPER_INTERVAL_SECONDS:    "${REAPER_INTERVAL_SECONDS:-30}"
+      SCHEDULER_INTERVAL_SECONDS: "${SCHEDULER_INTERVAL_SECONDS:-1}"
+      JOB_LOCK_TTL_MS:            "${JOB_LOCK_TTL_MS:-600000}"
+      RETRY_BASE_SECONDS:         "${RETRY_BASE_SECONDS:-30}"
+      RETRY_CAP_SECONDS:          "${RETRY_CAP_SECONDS:-3600}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      # The worker touches /tmp/worker.heartbeat on every poll cycle.
+      # This check verifies the file exists and was updated within the last 60 s.
+      test: >
+        ["CMD", "python", "-c",
+         "import os,sys,time; f='/tmp/worker.heartbeat'; sys.exit(0 if os.path.exists(f) and time.time()-os.path.getmtime(f)<60 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    networks:
+      - jobqueue_net
+
+  # ---------------------------------------------------------------------------
+  # Test runner — uses the `test` Dockerfile stage which includes
+  # dev dependencies, the tests/ directory, and pytest.ini.
+  # Usage:
+  #   docker compose run --rm test                  # run all tests
+  #   docker compose run --rm test pytest -v        # verbose
+  #   docker compose run --rm test pytest tests/test_api.py -v
+  # ---------------------------------------------------------------------------
+  test:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: test
+    command: pytest -v
+    volumes:
+      - ./src:/app/src:ro    # live-reload source changes without rebuild
+      - ./tests:/app/tests:ro
+    environment:
+      TEST_DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER:-jobqueue}:${POSTGRES_PASSWORD}@postgres:5432/jobqueue_test"
+      REDIS_URL:         "${REDIS_URL:-redis://redis:6379/0}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - jobqueue_net
+    profiles:
+      - test
+
+volumes:
+  postgres_data:
+    driver: local
+  redis_data:
+    driver: local
+
+networks:
+  jobqueue_net:
+    driver: bridge
